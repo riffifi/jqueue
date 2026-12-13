@@ -46,3 +46,41 @@ assert(queue.reap(conn, "single") == 0, "reaping is idempotent")
 assert(queue.get(conn, lost)["state"] == "dead", "job cannot be reclaimed after reaching its budget")
 assert(queue.lease(conn, "single") == nil, "dead jobs not claimed")
 queue.close(conn)
+
+# Retention is explicit, bounded, and must leave active jobs and other queues alone.
+let keep = queue.open(":memory:")
+let older = queue.enqueue(keep, "oldest", queue="work")
+let next = queue.enqueue(keep, "second", queue="work")
+let young = queue.enqueue(keep, "young", queue="work")
+let leased = queue.enqueue(keep, "live", queue="work")
+let still_queued = queue.enqueue(keep, "delayed", queue="work", delay_ms=100000)
+for id in [older, next, young] do
+    let claim = queue.lease(keep, "work")
+    assert(claim.id == id and queue.ack(keep, claim))
+end
+assert(queue.lease(keep, "work").id == leased)
+let dead = queue.enqueue(keep, "dead", queue="work", max_attempts=1)
+assert(queue.retry(keep, queue.lease(keep, "work")) == "dead")
+let another = queue.enqueue(keep, "other queue", queue="other")
+assert(queue.ack(keep, queue.lease(keep, "other")))
+db.execute(keep, "UPDATE main._jqueue_jobs SET finished_at_ms = 1 WHERE id IN (?1,?2,?3,?4)", [older,next,dead,another])
+db.execute(keep, "UPDATE main._jqueue_jobs SET lease_until_ms = 0 WHERE id = ?1", [leased])
+assert(queue.prune(keep, 3600000, queue="work", limit=1) == 1)
+assert(queue.get(keep, older) == nil and queue.get(keep, next) != nil)
+assert(queue.prune(keep, 3600000, queue="work") == 1)
+assert(queue.get(keep, young).state == "completed")
+assert(queue.get(keep, leased).state == "leased")
+assert(queue.get(keep, still_queued).state == "queued")
+assert(queue.get(keep, another).state == "completed")
+assert(queue.get(keep, dead).state == "dead")
+assert(queue.prune(keep, 3600000, queue="work", state="dead") == 1)
+assert(queue.get(keep, dead) == nil)
+assert(queue.prune(keep, 3600000, queue="work", state="dead") == 0)
+let rejected = false
+try
+    queue.prune(keep, 3600000, queue="work", state="leased")
+catch e
+    rejected = "retention state" in to_string(e)
+end
+assert(rejected)
+queue.close(keep)
