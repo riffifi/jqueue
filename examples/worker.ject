@@ -1,0 +1,37 @@
+import "../src/lib" as queue
+import "system" as system
+import "json" as json
+
+let args = system.args()
+if len(args) < 2 or not (args[1] in ["seed", "drain", "stats"]) then
+    print "Usage: ject examples/worker.ject FILE.sqlite3 <seed [COUNT]|drain [WORK_MS]|stats>"
+    system.exit(2)
+end
+let conn = queue.open(args[0])
+if args[1] == "seed" then
+    let count = 8
+    if len(args) == 3 then count = to_int(args[2]) end
+    assert(type_of(count) == "integer" and count >= 1 and count <= 10000, "COUNT must be 1–10000")
+    for n in 0..count do
+        queue.enqueue(conn, {"message": "example work", "sequence": n})
+    end
+    print json.to_json({"submitted": count})
+elseif args[1] == "drain" then
+    let work_ms = 0
+    if len(args) == 3 then work_ms = to_int(args[2]) end
+    assert(type_of(work_ms) == "integer" and work_ms >= 0 and work_ms <= 1000, "WORK_MS must be 0–1000")
+    let ids = []
+    let job = queue.lease(conn)
+    while job != nil do
+        # A real handler would perform idempotent work before acknowledging.
+        assert(job["payload"]["message"] == "example work", "unexpected demo job payload")
+        if work_ms > 0 then system.sleep(work_ms) end
+        assert(queue.ack(conn, job), "job lease expired while working")
+        ids.push(job["id"])
+        job = queue.lease(conn)
+    end
+    print json.to_json({"processed": ids})
+else
+    print json.to_json_pretty(queue.stats(conn))
+end
+queue.close(conn)
