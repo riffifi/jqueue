@@ -1,0 +1,150 @@
+import "jdb" as db
+import "json" as json
+
+# SQLite supplies the clock for every state transition, rather than a worker's
+# argument. 'subsec' is supported by SQLite bundled in the pinned JDB release.
+const clock_ms = "CAST(unixepoch('subsec') * 1000 AS INTEGER)"
+const job_fields = "id, queue, payload, state, attempt, max_attempts, available_at_ms, lease_until_ms, created_at_ms, finished_at_ms, last_error"
+const duration_max = 7776000000
+
+fn number(value, lower, upper, description)
+    assert(type_of(value) == "integer" and value >= lower and value <= upper, "jqueue: " + description)
+    return value
+end
+
+fn queue_name(queue)
+    assert(type_of(queue) == "string" and len(queue) > 0 and len(queue) <= 128 and queue == queue.trim(), "jqueue: queue must be a nonempty name of at most 128 characters")
+    return queue
+end
+
+fn job_key(job)
+    assert(type_of(job) == "dictionary" and has_key(job, "id") and has_key(job, "attempt"), "jqueue: expected a leased job with id and attempt")
+    let id = number(job["id"], 1, 9223372036854775807, "invalid job ID")
+    let attempt = number(job["attempt"], 1, 1000, "invalid lease attempt")
+    return [id, attempt]
+end
+
+fn job_result(result)
+    let rows = result["rows"]
+    if len(rows) == 0 then return nil end
+    let row = rows[0]
+    return {
+        "id": row[0],
+        "queue": row[1],
+        "payload": json.parse_json(row[2]),
+        "state": row[3],
+        "attempt": row[4],
+        "max_attempts": row[5],
+        "available_at_ms": row[6],
+        "lease_until_ms": row[7],
+        "created_at_ms": row[8],
+        "finished_at_ms": row[9],
+        "last_error": row[10]
+    }
+end
+
+fn install_schema(conn)
+    db.execute(conn, "CREATE TABLE IF NOT EXISTS main._jqueue_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('queued','leased','completed','dead')), attempt INTEGER NOT NULL DEFAULT 0 CHECK(attempt >= 0), max_attempts INTEGER NOT NULL CHECK(max_attempts BETWEEN 1 AND 1000 AND attempt <= max_attempts), available_at_ms INTEGER NOT NULL, lease_until_ms INTEGER, created_at_ms INTEGER NOT NULL, finished_at_ms INTEGER, last_error TEXT, CHECK((state = 'leased') = (lease_until_ms IS NOT NULL)), CHECK((state IN ('completed','dead')) = (finished_at_ms IS NOT NULL)))")
+    db.execute(conn, "CREATE INDEX IF NOT EXISTS main._jqueue_available ON _jqueue_jobs (queue, state, available_at_ms, id)")
+    db.execute(conn, "CREATE INDEX IF NOT EXISTS main._jqueue_expiry ON _jqueue_jobs (queue, state, lease_until_ms, id)")
+end
+
+export fn init(conn)
+    db.transaction(conn, install_schema)
+end
+
+export fn open(path)
+    let conn = db.sqlite(path)
+    try
+        init(conn)
+        return conn
+    catch err
+        db.close(conn)
+        throw err
+    end
+end
+
+export fn close(conn)
+    db.close(conn)
+end
+
+# Return the new SQLite job ID. No implicit transport/delivery to an external service.
+export fn enqueue(conn, payload, queue = "default", delay_ms = 0, max_attempts = 5)
+    queue_name(queue)
+    number(delay_ms, 0, duration_max, "delay must be 0–90 days in whole milliseconds")
+    number(max_attempts, 1, 1000, "max_attempts must be between 1 and 1000")
+    let encoded = json.to_json(payload)
+    assert(len(encoded) <= 262144, "jqueue: serialized JSON exceeds 262144 characters")
+    let sql = "INSERT INTO main._jqueue_jobs(queue, payload, state, available_at_ms, created_at_ms, max_attempts) VALUES (?1, ?2, 'queued', " + clock_ms + " + ?3, " + clock_ms + ", ?4) RETURNING id"
+    return db.query(conn, sql, [queue, encoded, delay_ms, max_attempts])["rows"][0][0]
+end
+
+# Sweep expired leases that have no attempt budget left. Expired leases with
+# remaining attempts can be claimed directly by the next lease operation.
+export fn reap(conn, queue = "default")
+    queue_name(queue)
+    let sql = "UPDATE main._jqueue_jobs SET state = 'dead', lease_until_ms = NULL, finished_at_ms = " + clock_ms + ", last_error = 'lease expired on final attempt' WHERE queue = ?1 AND state = 'leased' AND lease_until_ms <= " + clock_ms + " AND attempt >= max_attempts"
+    return db.execute(conn, sql, [queue])
+end
+
+# Strict expiry check on every completion/retry operation below. A worker
+# needs both the immutable row ID and attempt generation returned by lease.
+export fn lease(conn, queue = "default", lease_ms = 30000)
+    queue_name(queue)
+    number(lease_ms, 1, duration_max, "lease must be 1 millisecond–90 days")
+    db.execute(conn, "BEGIN IMMEDIATE")
+    try
+        reap(conn, queue)
+        let sql = "UPDATE main._jqueue_jobs SET state = 'leased', attempt = attempt + 1, lease_until_ms = " + clock_ms + " + ?2 WHERE id = (SELECT id FROM main._jqueue_jobs WHERE queue = ?1 AND attempt < max_attempts AND ((state = 'queued' AND available_at_ms <= " + clock_ms + ") OR (state = 'leased' AND lease_until_ms <= " + clock_ms + ")) ORDER BY available_at_ms, id LIMIT 1) RETURNING " + job_fields
+        let job = job_result(db.query(conn, sql, [queue, lease_ms]))
+        db.execute(conn, "COMMIT")
+        return job
+    catch err
+        try
+            db.execute(conn, "ROLLBACK")
+        catch cleanup_err
+            throw "jqueue: lease failed: " + err + "; rollback failed: " + cleanup_err
+        end
+        throw err
+    end
+end
+
+export fn ack(conn, job)
+    let key = job_key(job)
+    let sql = "UPDATE main._jqueue_jobs SET state = 'completed', lease_until_ms = NULL, finished_at_ms = " + clock_ms + " WHERE id = ?1 AND attempt = ?2 AND state = 'leased' AND lease_until_ms > " + clock_ms
+    return db.execute(conn, sql, key) == 1
+end
+
+export fn renew(conn, job, lease_ms = 30000)
+    let key = job_key(job)
+    number(lease_ms, 1, duration_max, "lease must be 1 millisecond–90 days")
+    let sql = "UPDATE main._jqueue_jobs SET lease_until_ms = MAX(lease_until_ms, " + clock_ms + " + ?3) WHERE id = ?1 AND attempt = ?2 AND state = 'leased' AND lease_until_ms > " + clock_ms + " RETURNING lease_until_ms"
+    let rows = db.query(conn, sql, [key[0], key[1], lease_ms])["rows"]
+    if len(rows) == 0 then return nil end
+    return rows[0][0]
+end
+
+export fn retry(conn, job, delay_ms = 0, error = nil)
+    let key = job_key(job)
+    number(delay_ms, 0, duration_max, "delay must be 0–90 days in whole milliseconds")
+    assert(error == nil or (type_of(error) == "string" and len(error) <= 4096), "jqueue: error must be nil or at most 4096 characters")
+    let sql = "UPDATE main._jqueue_jobs SET state = CASE WHEN attempt >= max_attempts THEN 'dead' ELSE 'queued' END, available_at_ms = " + clock_ms + " + ?3, lease_until_ms = NULL, finished_at_ms = CASE WHEN attempt >= max_attempts THEN " + clock_ms + " ELSE NULL END, last_error = ?4 WHERE id = ?1 AND attempt = ?2 AND state = 'leased' AND lease_until_ms > " + clock_ms + " RETURNING state"
+    let rows = db.query(conn, sql, [key[0], key[1], delay_ms, error])["rows"]
+    if len(rows) == 0 then return nil end
+    return rows[0][0]
+end
+
+export fn get(conn, id)
+    number(id, 1, 9223372036854775807, "invalid job ID")
+    return job_result(db.query(conn, "SELECT " + job_fields + " FROM main._jqueue_jobs WHERE id = ?1", [id]))
+end
+
+export fn stats(conn, queue = "default")
+    queue_name(queue)
+    let counts = {"queued": 0, "leased": 0, "completed": 0, "dead": 0, "expired": 0}
+    let result = db.query(conn, "SELECT state, COUNT(*) FROM main._jqueue_jobs WHERE queue = ?1 GROUP BY state UNION ALL SELECT 'expired', COUNT(*) FROM main._jqueue_jobs WHERE queue = ?1 AND state = 'leased' AND lease_until_ms <= " + clock_ms, [queue])
+    for row in result["rows"] do
+        counts[row[0]] = row[1]
+    end
+    return counts
+end
