@@ -3,8 +3,8 @@ import "system" as system
 import "json" as json
 
 let args = system.args()
-if len(args) < 2 or not (args[1] in ["seed", "drain", "stats"]) then
-    print "Usage: ject examples/worker.ject FILE.sqlite3 <seed [COUNT]|drain [WORK_MS]|stats>"
+if len(args) < 2 or not (args[1] in ["seed", "drain", "stats", "prune"]) then
+    print "Usage: ject examples/worker.ject FILE.sqlite3 <seed [COUNT]|drain [WORK_MS]|stats|prune AGE_MS [completed|dead]>"
     system.exit(2)
 end
 let conn = queue.open(args[0])
@@ -31,6 +31,12 @@ elseif args[1] == "drain" then
         job = queue.lease(conn)
     end
     print json.to_json({"processed": ids})
+elseif args[1] == "prune" then
+    assert(len(args) == 3 or len(args) == 4, "prune requires AGE_MS and optionally completed or dead")
+    let state = "completed"
+    if len(args) == 4 then state = args[3] end
+    let removed = queue.prune(conn, to_int(args[2]), state=state)
+    print json.to_json({"removed": removed, "state": state})
 else
     print json.to_json_pretty(queue.stats(conn))
 end
