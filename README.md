@@ -1,4 +1,4 @@
-# jqueue 0.1.0
+# jqueue 0.2.0
 
 A standalone durable SQLite job queue for Ject 1.0. It uses [JDB](https://github.com/riffifi/jdb), pinned by commit in the manifest and lockfile. No interpreter changes, database service, or external broker required.
 
@@ -55,6 +55,7 @@ queue.close(conn)
 | `renew(conn, job, lease_ms=30000)` | Extend a live claim from now without shortening it. Returns the new deadline or `nil` for a stale claim. |
 | `retry(conn, job, delay_ms=0, error=nil)` | Return a live job to the queue with a delay, or mark it dead if the attempt budget is exhausted. Returns `"queued"`, `"dead"`, or `nil` for a stale claim. |
 | `reap(conn, queue="default")` | Mark expired final attempts dead. Returns the number changed. Leasing also does this sweep. |
+| `prune(conn, older_than_ms, queue="default", state="completed", limit=1000)` | Permanently remove up to `limit` terminal jobs older than the requested age, oldest first; returns the number removed. Opt into dead-job retention with `state="dead"`. |
 | `get(conn, id)`, `stats(conn, queue="default")` | Read a job or counts by state. The `expired` count is a subset of `leased`; `queued` includes delayed jobs. |
 
 Job dictionaries have `id`, `queue`, `payload`, `state`, `attempt`, `max_attempts`, `available_at_ms`, `lease_until_ms`, `created_at_ms`, `finished_at_ms` and `last_error`. Attempt numbers start at 1 on first claim. Each new claim advances the generation; use the **same database** and the job returned by that claim when acknowledging, renewing, or retrying. The pair `id` and `attempt` fences stale workers; it is not an authorization secret.
@@ -63,6 +64,22 @@ Job dictionaries have `id`, `queue`, `payload`, `state`, `attempt`, `max_attempt
 
 - Job state lives in one local SQLite database. Claiming uses an immediate write transaction. JDB gives SQLite a five-second busy timeout. Use a separate connection per worker and a local file; this isn't a networked/distributed queue.
 - These are **at-least-once attempt semantics up to the configured retry budget**, not exactly-once execution. A crash or expired lease can cause duplicate work. Make external work idempotent and renew long-running claims before expiry; a stale acknowledgement does not undo work done outside the DB. Do not refresh a job by `get` and reuse that as a lease.
-- A claim selects from due jobs by availability time, then ID. Delayed jobs are not claimable until due. A final expired attempt becomes dead on the next queue sweep. Old completed/dead rows are retained; there is no automatic deletion.
+- A claim selects from due jobs by availability time, then ID. Delayed jobs are not claimable until due. A final expired attempt becomes dead on the next queue sweep. Old completed/dead rows are retained unless you explicitly call `prune`; there is no automatic deletion.
 - `lease` and `init` manage their own transactions, so use them outside a caller-owned transaction. Queue names are namespacing only, not access control. Use one trusted local app database and don't edit the reserved `_jqueue_jobs` table directly.
 - Time is SQLite's local-system UTC wall clock (epoch milliseconds). Large clock adjustments can shift deadlines. Payloads must be valid JSON values; Ject serialization is limited to 262,144 characters. Duration values are whole milliseconds and capped at 90 days. No worker daemon, retries scheduled by the queue itself, or inter-process notifications are provided; call `lease` as part of your worker loop.
+
+### Retain job history for a limited time
+
+For example, after a week, delete at most 1,000 completed jobs from the
+default queue in one SQLite statement:
+
+```sh
+ject examples/worker.ject jobs.sqlite3 prune 604800000
+```
+
+This is permanent. Keep a database backup if you need the history later.
+Queued and leased jobs are never deleted by retention, even when a lease
+is expired. Dead jobs are retained unless explicitly selected. The age
+is measured against SQLite's wall clock; the limit is 1–10,000 rows per
+call. The first open after upgrading adds a retention index without
+rewriting job rows.
