@@ -1,0 +1,8 @@
+[package]
+name = "jqueue"
+version = "0.1.0"
+edition = "2026"
+entry = "src/lib.ject"
+
+[dependencies]
+jdb = { git = "https://github.com/riffifi/jdb", rev = "849fec7357920478073146cad86e3b2c42efd244" }
